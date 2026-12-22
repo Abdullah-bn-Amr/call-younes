@@ -322,6 +322,47 @@
   var retryTimer = null;
   var isHost = false;
   var hudTimer = null;
+  var noteTimer = null;
+  var flipping = false;
+
+  /* ---------------- الكاميرات ---------------- */
+  function facingFromLabel(label) {
+    var l = String(label || '').toLowerCase();
+    if (/back|rear|environment|خلف/.test(l)) return 'environment';
+    if (/front|user|face|أمام|امام/.test(l)) return 'user';
+    return '';
+  }
+
+  function resolveFacing(track, fallback) {
+    try {
+      var s = (track && track.getSettings) ? track.getSettings() : {};
+      if (s.facingMode === 'user' || s.facingMode === 'environment') return s.facingMode;
+    } catch (e) {}
+    return facingFromLabel(track && track.label) || fallback;
+  }
+
+  async function videoInputs() {
+    try {
+      var list = await navigator.mediaDevices.enumerateDevices();
+      return list.filter(function (d) { return d.kind === 'videoinput'; });
+    } catch (e) { return []; }
+  }
+
+  async function openVideo(constraint) {
+    try {
+      var v = { width: { ideal: 1280 }, height: { ideal: 720 } };
+      for (var k in constraint) { if (Object.prototype.hasOwnProperty.call(constraint, k)) v[k] = constraint[k]; }
+      return await navigator.mediaDevices.getUserMedia({ audio: false, video: v });
+    } catch (e) { return null; }
+  }
+
+  function flashNote(text) {
+    if (!connected) return;             // مش بنلبخ على رسالة الانتظار
+    statusTxt.textContent = text;
+    statusEl.classList.remove('gone');
+    clearTimeout(noteTimer);
+    noteTimer = setTimeout(function () { statusEl.classList.add('gone'); }, 2600);
+  }
 
   /* ---------------- الواجهة ---------------- */
   function showHud() {
@@ -389,34 +430,83 @@
   }
 
   async function flipCamera() {
-    var old = localStream ? localStream.getVideoTracks()[0] : null;
-    var next = facing === 'user' ? 'environment' : 'user';
+    if (flipping) return;
+    flipping = true;
     try {
-      var fresh = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: { facingMode: next, width: { ideal: 1280 }, height: { ideal: 720 } }
-      });
+      var old = localStream ? localStream.getVideoTracks()[0] : null;
+      var st = (old && old.getSettings) ? old.getSettings() : {};
+      var curId = st.deviceId || '';
+      var curFacing = resolveFacing(old, facing);
+      var target = curFacing === 'environment' ? 'user' : 'environment';
+
+      // نشوف كاميرات الجهاز، ونرجح الكاميرا اللي على الناحية التانية
+      var inputs = await videoInputs();
+      var others = inputs.filter(function (d) { return d.deviceId && d.deviceId !== curId; });
+      var wanted = others.filter(function (d) { return facingFromLabel(d.label) === target; })[0] || others[0];
+      var nextId = wanted ? wanted.deviceId : '';
+
+      // 1) نطلب الناحية التانية بالظبط وهي شغالة
+      var fresh = await openVideo({ facingMode: { exact: target } });
+      if (!fresh && nextId) fresh = await openVideo({ deviceId: { exact: nextId } });
+
+      // 2) لو فشلت: نقفل الحالية الأول (موبايلات كتير مش بتفتح كاميرتين مع بعض) ونحاول تاني
+      var stoppedOld = false;
+      if (!fresh && old) {
+        try { old.stop(); } catch (e) {}
+        stoppedOld = true;
+        fresh = await openVideo({ facingMode: { exact: target } });
+        if (!fresh && nextId) fresh = await openVideo({ deviceId: { exact: nextId } });
+      }
+
+      if (!fresh) {
+        // نرجّع الكاميرا القديمة عشان المكالمة متبقاش من غير صورة
+        if (stoppedOld) {
+          var back = await openVideo({ facingMode: { exact: curFacing } });
+          if (!back && curId) back = await openVideo({ deviceId: { exact: curId } });
+          var bt = back ? back.getVideoTracks()[0] : null;
+          if (bt) { await swapVideoTrack(old, bt); }
+        }
+        flashNote('مفيش كاميرا تانية على الجهاز');
+        return;
+      }
+
       var track = fresh.getVideoTracks()[0];
-      if (!track) throw new Error('no track');
-      track.enabled = camOn;
-      var sender = (call && call.peerConnection) ? call.peerConnection.getSenders().filter(function (s) {
-        return s.track && s.track.kind === 'video';
-      })[0] : null;
-      if (sender) { try { await sender.replaceTrack(track); } catch (e) {} }
-      if (old) { localStream.removeTrack(old); old.stop(); }
-      localStream.addTrack(track);
-      localVideo.srcObject = new MediaStream([track]);
-      facing = next;
+      if (!track) { flashNote('مفيش كاميرا تانية على الجهاز'); return; }
+
+      await swapVideoTrack(old, track);
+      facing = resolveFacing(track, target);
       applyMirror();
-      tuneSender();
-    } catch (e) {
-      /* الجهاز ممكن يكون مالوش كاميرا تانية — بنسيب الحالية زي ما هي */
+    } finally {
+      flipping = false;
     }
+  }
+
+  /* بتحط الكاميرا الجديدة مكان القديمة من غير ما المكالمة تقع */
+  async function swapVideoTrack(oldTrack, track) {
+    track.enabled = camOn;
+    var sender = (call && call.peerConnection) ? call.peerConnection.getSenders().filter(function (s) {
+      return s.track && s.track.kind === 'video';
+    })[0] : null;
+    if (sender) { try { await sender.replaceTrack(track); } catch (e) {} }
+
+    var audio = localStream ? localStream.getAudioTracks().slice() : [];
+    if (localStream && oldTrack) { try { localStream.removeTrack(oldTrack); } catch (e) {} }
+    if (localStream) localStream.addTrack(track);
+    else localStream = new MediaStream([track]);
+    if (oldTrack && oldTrack !== track) { try { oldTrack.stop(); } catch (e) {} }
+
+    localVideo.srcObject = new MediaStream([track].concat(audio));
+    tuneSender();
   }
 
   btnMic.addEventListener('click', function () { setMic(!micOn); showHud(); });
   btnCam.addEventListener('click', function () { setCam(!camOn); showHud(); });
-  btnFlip.addEventListener('click', function () { flipCamera(); showHud(); });
+  btnFlip.addEventListener('click', function () {
+    showHud();
+    // أي غلط في التبديل ميسيبش الزرار يبان ميت
+    try { flipCamera().catch(function () { flashNote('مش قادر أبدل الكاميرا'); }); }
+    catch (e) { flashNote('مش قادر أبدل الكاميرا'); }
+  });
   btnEnd.addEventListener('click', function () { endCall(); });
 
   /* ---------------- جودة أعلى ---------------- */
@@ -540,7 +630,7 @@
   async function boot() {
     setStatus('بنوصلك بالمكالمة…');
     try {
-      localStream = await getMedia();
+      var stream = await getMedia();
     } catch (e) {
       var msg = 'اتأكد إن النت شغال، واسمح للمتصفح بالكاميرا والمايك، وجرب تاني.';
       if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) {
@@ -553,8 +643,15 @@
       hideStatus();
       return;
     }
-    localVideo.srcObject = localStream;
-    applyMirror();
+    // لو المستخدم بدّل الكاميرا قبل ما الأولى تجهز، منسيبش النتيجة القديمة تغلب
+    if (localStream) {
+      stream.getTracks().forEach(function (t) { t.stop(); });
+    } else {
+      localStream = stream;
+      localVideo.srcObject = localStream;
+      facing = resolveFacing(localStream.getVideoTracks()[0], facing);
+      applyMirror();
+    }
     paintControls();
     setStatus('بندور على بعض…');
     startHost();
