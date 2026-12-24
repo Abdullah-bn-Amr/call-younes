@@ -321,7 +321,7 @@
   var micOn = true;
   var camOn = true;
   var retryTimer = null;
-  var isHost = false;
+  var healthTimer = null, lastBytes = -1, lastBytesAt = 0, badStateSince = 0;
   var hudTimer = null;
   var noteTimer = null;
   var flipping = false;
@@ -525,7 +525,36 @@
     } catch (e) {}
   }
 
-  /* ---------------- الاتصال ---------------- */
+  /* ---------------- الاتصال ----------------
+     كل الناس بيدخلوا نفس الغرفة: أول واحد بيمسك اسم الغرفة الثابت،
+     وأي حد تاني بيلاقي الاسم محجوز بيبقى ضيف وبيتصل بصاحب الغرفة.
+     لو صاحب الغرفة خرج أو عمل ريفريش، الضيف بيفضل يحاول لحد ما يرجع،
+     ولو الغرفة فضيت خالص أي حد بياخدها. مفيش حالة بتقف لوحدها.
+     ------------------------------------------------------------------ */
+  var HOST_ID = CONFIG.room;          // نفس الاسم عند كل الأجهزة، ومفيش عشوائية فيه
+  var role = 'none';                  // 'host' = صاحب الغرفة، 'guest' = ضيف
+  var connected = false;
+  var hostMisses = 0;                 // كام مرة لقينا الغرفة فاضية
+  var guestTries = 0;                 // كام محاولة اتصال عملناها من غير نتيجة
+
+  function clearRetry() { clearTimeout(retryTimer); retryTimer = null; }
+
+  /* بنشيل المستمعين الأول عشان destroy ميرجعش ينادي على نفس الدوال */
+  function dropPeer() {
+    var p = peer;
+    peer = null;
+    if (!p) return;
+    try { if (p.removeAllListeners) p.removeAllListeners(); } catch (e) {}
+    try { p.destroy(); } catch (e) {}
+  }
+
+  function closeCall() {
+    var c = call;
+    call = null;
+    if (!c) return;
+    try { c.close(); } catch (e) {}
+  }
+
   function bindCall(c) {
     call = c;
     c.on('stream', function (stream) {
@@ -533,12 +562,26 @@
       remoteVideo.play().catch(function () {});
       if (!connected) {
         connected = true;
+        hostMisses = 0;
+        guestTries = 0;
+        clearRetry();
+        startHealth();
         hideStatus();
         tuneSender();
         showHud();
       }
     });
-    c.on('close', function () { if (connected) endCall(true); });
+    c.on('close', function () {
+      if (call !== c) return;
+      call = null;
+      if (!connected) return;
+      // الطرف التاني خرج أو عمل ريفريش: منقفلش الصفحة، بنستناه يرجع
+      connected = false;
+      stopHealth();
+      remoteVideo.srcObject = null;
+      setStatus(role === 'host' ? 'مستنيين الطرف التاني…' : 'بندور على بعض…');
+      if (role === 'guest') scheduleTick(700);
+    });
     c.on('error', function () {});
   }
 
@@ -546,63 +589,213 @@
     return new Peer(id, { config: ICE, debug: 0 });
   }
 
-  function startHost() {
-    isHost = true;
-    peer = makePeer(CONFIG.room);
-    peer.on('open', function () {
+  /* ---------- مراقبة المكالمة ----------
+     لو الطرف التاني خرج أو قفل التطبيق، الاتصال بيموت من غير ما يتبعت أي إشارة،
+     فالضيف كان يفضل مستني على مكالمة ميتة. بنشوف حالة الاتصال وحركة البيانات
+     كل شوية، ولو وقفت بنقفل ونرجع نحاول من جديد لوحدنا. */
+  function startHealth() {
+    clearTimeout(healthTimer);
+    lastBytes = -1; lastBytesAt = Date.now(); badStateSince = 0;
+    healthTimer = setTimeout(healthTick, 3000);
+  }
+
+  function stopHealth() {
+    clearTimeout(healthTimer);
+    healthTimer = null;
+    lastBytes = -1; badStateSince = 0;
+  }
+
+  function callDead() {
+    if (!connected) return;
+    connected = false;
+    stopHealth();
+    remoteVideo.srcObject = null;
+    closeCall();
+    if (role === 'guest') { setStatus('بندور على بعض…'); scheduleTick(300); }
+    else { setStatus('مستنيين الطرف التاني…'); }
+  }
+
+  function healthTick() {
+    healthTimer = null;
+    if (!connected || !call) { stopHealth(); return; }
+    healthTimer = setTimeout(healthTick, 3000);
+    var c = call;
+    var pc = c.peerConnection;
+    if (!pc) return;
+    var st = pc.connectionState || '';
+    if (st === 'connected') { lastBytesAt = Date.now(); badStateSince = 0; return; }
+    if (st === 'failed' || st === 'closed') { callDead(); return; }
+    if (st === 'disconnected') {
+      if (!badStateSince) badStateSince = Date.now();
+      if (Date.now() - badStateSince > 6000) { callDead(); return; }
+    } else {
+      badStateSince = 0;
+    }
+    pc.getStats().then(function (stats) {
+      if (!connected || call !== c) return;
+      var bytes = 0;
+      stats.forEach(function (r) {
+        if (r.type === 'outbound-rtp') bytes += r.bytesSent || 0;
+        else if (r.type === 'inbound-rtp') bytes += r.bytesReceived || 0;
+      });
+      if (bytes > lastBytes) { lastBytes = bytes; lastBytesAt = Date.now(); }
+      else if (Date.now() - lastBytesAt > 15000) callDead();
+    }).catch(function () {});
+  }
+
+  /* ---------- صاحب الغرفة ---------- */
+  function claimHost() {
+    clearRetry();
+    role = 'host';
+    closeCall();
+    dropPeer();
+    var p = makePeer(HOST_ID);
+    peer = p;
+
+    p.on('open', function () {
+      if (peer !== p) return;
+      hostMisses = 0;
       setStatus('مستنيين الطرف التاني…');
     });
-    peer.on('call', function (incoming) {
+
+    p.on('call', function (incoming) {
+      if (peer !== p) { try { incoming.close(); } catch (e) {} return; }
+      // الغرفة لاتنين بس: لو فيه واحد معانا بالفعل منقبلش حد تالت
+      if (connected || call) { try { incoming.close(); } catch (e) {} return; }
       bindCall(incoming);
-      incoming.answer(localStream);
+      try { incoming.answer(localStream); } catch (e) {}
     });
-    peer.on('error', function (err) {
-      if (err && err.type === 'unavailable-id') {
-        try { peer.destroy(); } catch (e) {}
-        peer = null;
-        startGuest();
+
+    p.on('error', function (err) {
+      if (peer !== p) return;
+      var t = (err && err.type) || '';
+      if (t === 'unavailable-id') {
+        // حد تاني ماسك الغرفة → إحنا الضيف
+        startGuest(0);
+      } else if (t === 'network' || t === 'server-error' || t === 'socket-error' ||
+                 t === 'socket-closed' || t === 'invalid-id' || t === 'invalid-key') {
+        dropPeer();
+        retryTimer = setTimeout(claimHost, 1800);
       }
     });
-    peer.on('disconnected', function () { try { peer.reconnect(); } catch (e) {} });
+
+    p.on('disconnected', function () {
+      if (peer !== p) return;
+      try { p.reconnect(); } catch (e) {}
+      clearRetry();
+      retryTimer = setTimeout(function () {
+        if (peer === p && !connected && !p.open) claimHost();
+      }, 3000);
+    });
+
+    p.on('close', function () {
+      if (peer !== p || connected) return;
+      dropPeer();
+      retryTimer = setTimeout(claimHost, 1200);
+    });
   }
 
-  function startGuest() {
-    isHost = false;
-    peer = makePeer(null);
-    peer.on('open', function () { callHost(); });
-    peer.on('call', function (incoming) {
-      bindCall(incoming);
-      incoming.answer(localStream);
+  /* ---------- الضيف ---------- */
+  function startGuest(misses) {
+    clearRetry();
+    role = 'guest';
+    guestTries = 0;
+    hostMisses = misses || 0;
+    closeCall();
+    dropPeer();
+    var p = makePeer(null);
+    peer = p;
+
+    p.on('open', function () {
+      if (peer !== p) return;
+      setStatus('بندور على بعض…');
+      tick();
     });
-    peer.on('error', function (err) {
-      if (err && err.type === 'peer-unavailable') {
-        clearTimeout(retryTimer);
-        retryTimer = setTimeout(callHost, 2500);
+
+    p.on('call', function (incoming) {
+      if (peer !== p) { try { incoming.close(); } catch (e) {} return; }
+      // الغرفة لاتنين بس: لو فيه واحد معانا بالفعل منقبلش حد تالت
+      if (connected || call) { try { incoming.close(); } catch (e) {} return; }
+      bindCall(incoming);
+      try { incoming.answer(localStream); } catch (e) {}
+    });
+
+    p.on('error', function (err) {
+      if (peer !== p) return;
+      var t = (err && err.type) || '';
+      if (t === 'peer-unavailable') {
+        hostMissing();
+      } else if (t === 'unavailable-id' || t === 'network' || t === 'server-error' ||
+                 t === 'socket-error' || t === 'socket-closed') {
+        // اسم عشوائي اتصادم أو السيرفر وقع لحظة → اتصال جديد ونجرب تاني
+        var keep = hostMisses;
+        dropPeer();
+        retryTimer = setTimeout(function () { startGuest(keep); }, 900);
       }
     });
-    peer.on('disconnected', function () { try { peer.reconnect(); } catch (e) {} });
+
+    p.on('disconnected', function () {
+      if (peer !== p) return;
+      try { p.reconnect(); } catch (e) {}
+      clearRetry();
+      retryTimer = setTimeout(function () {
+        if (peer === p && !p.open) { var keep = hostMisses; dropPeer(); startGuest(keep); }
+      }, 3000);
+    });
   }
 
-  function callHost() {
-    if (!peer || peer.destroyed || !peer.open || !localStream) return;
-    if (connected) return;
+  function scheduleTick(ms) { clearRetry(); retryTimer = setTimeout(tick, ms); }
+
+  /* محاولة الاتصال بصاحب الغرفة، وبتفضل تعيد كل شوية لحد ما توصل */
+  function tick() {
+    clearRetry();
+    if (role !== 'guest' || connected) return;
+    if (!peer || peer.destroyed) { startGuest(hostMisses); return; }
+    if (!peer.open) { retryTimer = setTimeout(tick, 1200); return; }
+    if (call) {
+      // فيه محاولة مفتوحة لسه مجابتش صورة: نستناها شوية، وبعدين نقفلها ونجرب تاني
+      retryTimer = setTimeout(function () {
+        if (connected || role !== 'guest') return;
+        closeCall();
+        tick();
+      }, 9000);
+      return;
+    }
     try {
-      var c = peer.call(CONFIG.room, localStream);
-      if (c) {
-        bindCall(c);
-        setStatus('بندور على بعض…');
-      }
+      var c = peer.call(HOST_ID, localStream);
+      if (c) { bindCall(c); setStatus('بندور على بعض…'); guestTries++; }
     } catch (e) {}
+    // لو الغرفة مشغولة، بنبعد بين المحاولات شوية بدل ما نزن عليها كل ٣ ثواني
+    retryTimer = setTimeout(tick, Math.min(2500 + guestTries * 1500, 12000));
+  }
+
+  /* الغرفة فاضية على السيرفر: يا صاحبها لسه مفتحش، يا إما خرج.
+     بعد كام محاولة بنمسكها إحنا، ولو ظهر هو تاني بيرجع ضيف عندنا. */
+  function hostMissing() {
+    closeCall();
+    hostMisses++;
+    if (hostMisses >= 3) {
+      hostMisses = 0;
+      retryTimer = setTimeout(claimHost, 150 + Math.random() * 600);
+      return;
+    }
+    scheduleTick(1000 + hostMisses * 700);
+  }
+
+  function startSignaling() {
+    clearRetry();
+    hostMisses = 0;
+    claimHost();
   }
 
   /* ---------------- الإنهاء ---------------- */
   function endCall(remoteClosed) {
-    clearTimeout(retryTimer);
+    clearRetry();
+    stopHealth();
     connected = false;
-    try { if (call) call.close(); } catch (e) {}
-    call = null;
-    try { if (peer) peer.destroy(); } catch (e) {}
-    peer = null;
+    role = 'none';
+    closeCall();
+    dropPeer();
     if (localStream) {
       localStream.getTracks().forEach(function (t) { t.stop(); });
       localStream = null;
@@ -655,7 +848,7 @@
     }
     paintControls();
     setStatus('بندور على بعض…');
-    startHost();
+    startSignaling();
   }
 
   /* بنستنى الدوسة على الزرار: الكاميرا بتطلب بعد لمسة حقيقية من المستخدم */
