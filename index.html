@@ -519,7 +519,7 @@
   var BROKERS = ['wss://broker.hivemq.com:8884/mqtt', 'wss://broker.emqx.io:8084/mqtt'];
   var myId = Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-3);
   var peerId = null, role = 'none';
-  var searchTimer = null, watchdog = null, pingTimer = null;
+  var searchTimer = null, pollTimer = null, watchdog = null, pingTimer = null;
   var helloAt = 0, lastSeen = 0, offerSentAt = 0;
   var pendingCands = [], candTimer = null;
   var lastBytes = -1, lastBytesAt = 0, badSince = 0;
