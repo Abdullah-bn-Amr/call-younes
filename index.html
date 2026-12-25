@@ -732,6 +732,7 @@
 
   function onHello(m) {
     if (connected) return;
+    if (peerId === m.from && role === 'offerer' && Date.now() - offerSentAt < 6000) return;
     var same = (peerId === m.from);
     peerId = m.from;
     var want = (myId < peerId) ? 'offerer' : 'answerer';
